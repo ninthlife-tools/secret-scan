@@ -17,6 +17,8 @@ python3 secret_scan.py --format sarif > results.sarif  # SARIF 2.1.0 for code-sc
 python3 secret_scan.py --exclude fixtures --exclude testdata
 python3 secret_scan.py --history                            # also scan git history
 python3 secret_scan.py --history --history-max-commits 100  # cap history scan
+python3 secret_scan.py --staged                             # scan only git-staged changes
+python3 secret_scan.py --install-hook [path]                # install the pre-commit hook
 ```
 
 Exit codes: `0` clean, `1` findings, `2` bad usage (including a missing or
@@ -70,6 +72,32 @@ full tree attributes every finding to a commit that actually contains it.
   than the cap is not scanned.
 - Requires git on PATH; outside a git repository `--history` exits 2.
 
+## Pre-commit hook mode
+
+`--staged` scans only what is about to be committed: the added lines in
+`git diff --cached --unified=0 --no-color`, attributed to file and new-file
+line number. Only added lines are scanned — a secret sitting on an untouched
+or deleted line was already committed and is a job for `--history` (the two
+flags are mutually exclusive). Inline `secret-scan:ignore`, `--baseline`,
+`--json`, `--format sarif`, and `--exclude` all compose with `--staged`.
+Outside a git repository, or when nothing is staged, it prints a one-line
+note and exits 0, so the hook never blocks a commit for the wrong reasons.
+
+`--install-hook [path]` (default: current directory) installs a pre-commit
+hook running `python3 <absolute path to secret_scan.py> --staged`, so a
+commit containing a staged secret fails before it exists. The hooks
+directory is resolved with `git rev-parse --git-path hooks`, so a custom
+`core.hooksPath` is honoured. The installer is append-safe and idempotent,
+and prints exactly what it did:
+
+- No existing hook: writes an executable `pre-commit` with a shebang, a
+  marker comment, and the scan command.
+- Existing hook: appends marker + command instead of clobbering, making the
+  file executable if it was not.
+- Marker already present: says so and exits 0 without touching the file.
+
+Outside a git repository `--install-hook` exits 2.
+
 ## Tests
 
 ```bash
@@ -89,10 +117,6 @@ python3 -m unittest -v
   (default 500); anything older is not scanned.
 - The history scan goes through `git grep` and does not apply the 1 MB
   per-file size skip the working-tree scan uses.
-
-## Roadmap (Pro candidates)
-
-- Pre-commit hook mode
 
 ## Business context
 

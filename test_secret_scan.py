@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -281,6 +282,152 @@ class HistoryScanTest(unittest.TestCase):
         code, out, _ = self.run_main("--history", "--baseline", str(baseline_path))
         self.assertEqual(code, 0)
         self.assertNotIn("aws-access-key", out)
+
+
+class StagedScanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args, check=True):
+        return subprocess.run(
+            [
+                "git", "-C", str(self.root),
+                "-c", "user.email=test@example.com",
+                "-c", "user.name=Test",
+                "-c", "commit.gpgsign=false",
+                *args,
+            ],
+            check=check,
+            capture_output=True,
+            text=True,
+        )
+
+    def init_repo(self):
+        self.git("init")
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = secret_scan.main([str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def install_hook(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = secret_scan.main(["--install-hook", str(self.root)])
+        return code, out.getvalue(), err.getvalue()
+
+    def hook_path(self) -> Path:
+        return self.root / ".git" / "hooks" / "pre-commit"
+
+    def test_staged_secret_exits_1(self):
+        self.init_repo()
+        (self.root / "leak.txt").write_text("AKIAIOSFODNN7EXAMPLE\n")
+        self.git("add", "leak.txt")
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 1)
+        self.assertIn("leak.txt:1: aws-access-key", out)
+
+    def test_unstaged_secret_not_flagged(self):
+        self.init_repo()
+        (self.root / "leak.txt").write_text("clean = true\n")
+        self.git("add", "leak.txt")
+        self.git("commit", "-m", "clean")
+        (self.root / "leak.txt").write_text("clean = true\nAKIAIOSFODNN7EXAMPLE\n")
+        (self.root / "other.txt").write_text("x = 1\n")
+        self.git("add", "other.txt")
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 0)
+        self.assertNotIn("aws-access-key", out)
+
+    def test_clean_staged_change_exits_0(self):
+        self.init_repo()
+        (self.root / "ok.py").write_text("x = 1\n")
+        self.git("add", "ok.py")
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 0)
+        self.assertNotIn("secret(s) found", out)
+
+    def test_staged_non_repo_exits_0_with_note(self):
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 0)
+        self.assertIn("not a git repository", out)
+
+    def test_staged_nothing_staged_exits_0_with_note(self):
+        self.init_repo()
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 0)
+        self.assertIn("no staged changes", out)
+
+    def test_staged_line_numbers_track_new_file(self):
+        self.init_repo()
+        (self.root / "leak.txt").write_text("one = 1\ntwo = 2\nthree = 3\n")
+        self.git("add", "leak.txt")
+        self.git("commit", "-m", "base")
+        (self.root / "leak.txt").write_text("one = 1\nAKIAIOSFODNN7EXAMPLE\ntwo = 2\nthree = 3\n")
+        self.git("add", "leak.txt")
+        code, out, _ = self.run_main("--staged")
+        self.assertEqual(code, 1)
+        self.assertIn("leak.txt:2: aws-access-key", out)
+
+    def test_install_hook_creates_executable_hook(self):
+        self.init_repo()
+        code, out, _ = self.install_hook()
+        self.assertEqual(code, 0)
+        hook = self.hook_path()
+        self.assertTrue(hook.is_file())
+        content = hook.read_text()
+        self.assertIn("#!/bin/sh", content)
+        self.assertIn(secret_scan.HOOK_MARKER, content)
+        self.assertIn("--staged", content)
+        self.assertTrue(os.access(hook, os.X_OK))
+        self.assertIn("created", out)
+
+    def test_install_hook_appends_to_existing_hook(self):
+        self.init_repo()
+        self.hook_path().write_text("#!/bin/sh\necho existing\n")
+        code, out, _ = self.install_hook()
+        self.assertEqual(code, 0)
+        content = self.hook_path().read_text()
+        self.assertIn("echo existing", content)
+        self.assertIn(secret_scan.HOOK_MARKER, content)
+        self.assertIn("appended", out)
+
+    def test_install_hook_is_idempotent(self):
+        self.init_repo()
+        code, _, _ = self.install_hook()
+        self.assertEqual(code, 0)
+        code, out, _ = self.install_hook()
+        self.assertEqual(code, 0)
+        self.assertIn("already", out)
+        content = self.hook_path().read_text()
+        self.assertEqual(content.count(secret_scan.HOOK_MARKER), 1)
+
+    def test_install_hook_non_repo_exits_2(self):
+        code, _, err = self.install_hook()
+        self.assertEqual(code, 2)
+        self.assertIn("not a git repository", err)
+
+    def test_installed_hook_blocks_commit_with_secret(self):
+        self.init_repo()
+        self.install_hook()
+        (self.root / "leak.txt").write_text("AKIAIOSFODNN7EXAMPLE\n")
+        self.git("add", "leak.txt")
+        result = self.git("commit", "-m", "add leak", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("aws-access-key", result.stdout + result.stderr)
+
+    def test_installed_hook_allows_clean_commit(self):
+        self.init_repo()
+        self.install_hook()
+        (self.root / "ok.py").write_text("x = 1\n")
+        self.git("add", "ok.py")
+        result = self.git("commit", "-m", "clean", check=False)
+        self.assertEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
